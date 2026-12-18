@@ -12,7 +12,7 @@ name = "frodo-kem-rs"
 readme = "README.md"
 repository = "https://github.com/mikelodder7/frodoKem"
 rust-version = "1.89"
-version = "0.10.0"
+version = "0.11.0"
 
 [features]
 default = [
@@ -21,6 +21,7 @@ default = [
     "serde",
 ]
 hazmat = []
+katana = ["frodo"]
 efrodo = [
     "efrodo640aes",
     "efrodo640shake",
@@ -96,6 +97,7 @@ toml = "1.1.0"
 features = [
     "frodo",
     "efrodo",
+    "katana",
     "openssl",
     "serde",
 ]
@@ -112,3 +114,9 @@ name = "frodo"
 harness = false
 path = "benches/frodo.rs"
 required-features = ["frodo"]
+
+[[bench]]
+name = "katana"
+harness = false
+path = "benches/katana.rs"
+required-features = ["katana", "efrodo"]

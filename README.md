@@ -90,7 +90,7 @@ with the same care as a secret key.
 To speed up AES, there are a few options available:
 
 - `RUSTFLAGS="--cfg aes_armv8" cargo build --release` ensures that the ARMv8 AES instructions are used if available.
-- `frodo-kem-rs = { version = "0.10", features = ["openssl"] }` uses OpenSSL for AES.
+- `frodo-kem-rs = { version = "0.11", features = ["openssl"] }` uses OpenSSL for AES.
 
 By default, the `aes` crate auto-detects the best AES implementation for x86 and
 x86_64 platforms, but not on ARMv8, where it defaults to the software
@@ -106,6 +106,18 @@ OpenSSL tends to be faster than the `aes` Rust crate implementation by about 10-
 SHAKE auto-detects the best implementation for your platform, or, like AES, you can enable the `openssl` feature for it as well.
 
 On ARMv8, the Rust SHAKE implementation is faster than the OpenSSL implementation by about 22-25%.
+
+## Experimental: Katana ratcheting KEM
+
+The `katana` feature adds [`katana`](https://docs.rs/frodo-kem-rs/latest/frodo_kem_rs/katana/), a port of the Katana ratcheting KEM from Dodis, Jost, Katsumata, Prest and Schmidt, *Triple Ratchet*, to FrodoKEM's plain LWE. A ratchet message is the sender's fresh public key plus a small ciphertext, about 24% to 37% smaller than a FrodoKEM public key plus ciphertext.
+
+It is **not** FrodoKEM, is not standardized or independently reviewed, and is only IND-CPA with forward secrecy. Do not use it in production. See the module docs for the security assumptions and the full reference list.
+
+References:
+
+- Y. Dodis, D. Jost, S. Katsumata, T. Prest, R. Schmidt. *Triple Ratchet: A Bandwidth Efficient Hybrid-Secure Signal Protocol.* EUROCRYPT 2025. Full version: [ePrint 2025/078](https://eprint.iacr.org/2025/078). Katana is Section 6.
+- D. Kim, D. Lee, J. Seo, Y. Song. *Toward Practical Lattice-Based Proof of Knowledge from Hint-MLWE.* CRYPTO 2023. The hint-MLWE assumption behind the security proof.
+- J. Alwen, S. Coretti, Y. Dodis. *The Double Ratchet: Security Notions, Proofs, and Modularization for the Signal Protocol.* EUROCRYPT 2019. The earlier FrodoKEM-based ratchet that Katana repairs.
 
 ## Serialization
 

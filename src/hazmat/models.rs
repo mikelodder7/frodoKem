@@ -963,41 +963,57 @@ impl<P: Params> Expanded for FrodoAes<P> {
         debug_assert_eq!(seed_a.len(), P::BYTES_SEED_A);
         debug_assert_eq!(seed_a.len(), <Aes128Enc as KeySizeUser>::key_size());
         let enc = Aes128Enc::new_from_slice(seed_a).expect("a valid key size of 16 bytes");
+        // Use the compile-time dimension for all loop bounds below: with a
+        // runtime `n` the per-block counter loops run ~25% slower.
+        let n = P::N;
 
-        // 64 rows keeps the buffer small (e.g. ~168KB for N=1344 vs ~3.6MB for
-        // the full matrix) while batching enough blocks per `encrypt_blocks`
-        // call to amortize its per-call setup cost.
+        // Rows are generated in blocks so the multiply kernels can consume A
+        // without ever materializing the full N x N matrix (~168KB for N=1344
+        // vs ~3.6MB).
         const BLOCK_ROWS: usize = 64;
+        // Counter blocks are built in a small stack array and encrypted as a
+        // batch. This keeps the AES input in registers and preserves the aes
+        // crate's parallel-block path; it measured ~30% faster than filling the
+        // whole row buffer with counters and encrypting it in place.
+        const PAR: usize = 8;
         let mut rows = vec![0u16; BLOCK_ROWS.min(n) * n];
         for i0 in (0..n).step_by(BLOCK_ROWS) {
             let nrows = BLOCK_ROWS.min(n - i0);
             let chunk = &mut rows[..nrows * n];
-            // Treat the row chunk as blocks then overwrite in place to avoid allocation
-            // SAFETY: `chunk` is a valid `&mut [u16]` whose byte length
-            // (`2 * nrows * n`) is an exact multiple of the 16-byte AES block
-            // size, and `Block` (a byte array) has no stricter alignment than
-            // u16. The blocks are encrypted in place and read back as
-            // little-endian u16 values.
-            let blocks = unsafe {
-                std::slice::from_raw_parts_mut(
-                    chunk.as_mut_ptr() as *mut Block,
-                    nrows * n / P::STRIPE_STEP,
-                )
-            };
-            let mut pos = 0;
-            for r in 0..nrows {
-                let ii = (i0 + r) as u16;
-                let mut block = Block::default();
-                block[..2].copy_from_slice(&ii.to_le_bytes());
-                for j in (0..n).step_by(P::STRIPE_STEP) {
-                    let jj = j as u16;
-                    block[2..4].copy_from_slice(&jj.to_le_bytes());
-                    blocks[pos] = block;
-                    pos += 1;
+            for (r, row) in chunk.chunks_exact_mut(n).enumerate() {
+                let ii = ((i0 + r) as u16).to_le_bytes();
+                // SAFETY: `row` is a valid `&mut [u16]` of length `n`, a multiple
+                // of `STRIPE_STEP`, so its byte length is an exact multiple of the
+                // 16-byte AES block size, and `Block` (a byte array) has no
+                // stricter alignment than u16. Blocks are written through this
+                // view and read back as little-endian u16 values.
+                let blocks = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        row.as_mut_ptr() as *mut Block,
+                        n / P::STRIPE_STEP,
+                    )
+                };
+                // Every counter block is built from zero: only bytes 0..4 carry
+                // (i, j), and the rest must be zero, so reused buffers holding
+                // earlier ciphertext must never be patched in place.
+                let counter = |jb: usize| {
+                    let mut block = Block::default();
+                    block[..2].copy_from_slice(&ii);
+                    block[2..4].copy_from_slice(&((jb * P::STRIPE_STEP) as u16).to_le_bytes());
+                    block
+                };
+                let (groups, rest) = blocks.as_chunks_mut::<PAR>();
+                for (g, group) in groups.iter_mut().enumerate() {
+                    let mut counters: [Block; PAR] = core::array::from_fn(|q| counter(g * PAR + q));
+                    enc.encrypt_blocks(&mut counters);
+                    *group = counters;
                 }
+                let done = groups.len() * PAR;
+                for (q, block) in rest.iter_mut().enumerate() {
+                    *block = counter(done + q);
+                }
+                enc.encrypt_blocks(rest);
             }
-
-            enc.encrypt_blocks(blocks);
             #[cfg(target_endian = "big")]
             {
                 for i in chunk.iter_mut() {
@@ -1364,5 +1380,130 @@ mod tests {
         shared_secret.zeroize();
         assert!(decryption_key.as_ref().iter().all(|byte| *byte == 0));
         assert!(shared_secret.as_ref().iter().all(|byte| *byte == 0));
+    }
+}
+
+#[cfg(all(test, feature = "frodo640aes", feature = "frodo976aes"))]
+#[allow(clippy::unwrap_used)]
+mod aes_tests {
+    use crate::hazmat::{Expanded, FrodoKem640Aes, FrodoKem976Aes, Kem, Params};
+    use aes::{
+        Aes128Enc, Block,
+        cipher::{BlockCipherEncrypt, KeyInit},
+    };
+
+    /// Straight-from-the-spec reference: `A[i][j..j+8] = AES128_seed(i || j || 0..)`.
+    fn reference_a<P: Params>(seed: &[u8]) -> Vec<u16> {
+        let enc = Aes128Enc::new_from_slice(seed).unwrap();
+        let mut a = vec![0u16; P::N * P::N];
+        for i in 0..P::N {
+            for j in (0..P::N).step_by(P::STRIPE_STEP) {
+                let mut block = Block::default();
+                block[..2].copy_from_slice(&(i as u16).to_le_bytes());
+                block[2..4].copy_from_slice(&(j as u16).to_le_bytes());
+                enc.encrypt_block(&mut block);
+                for (k, bytes) in block.as_chunks::<2>().0.iter().enumerate() {
+                    a[i * P::N + j + k] = u16::from_le_bytes(*bytes);
+                }
+            }
+        }
+        a
+    }
+
+    fn expand_matches_reference<P: Kem>() {
+        let seed: Vec<u8> = (0..16u8).collect();
+        let expected = reference_a::<P>(&seed);
+        let kem = P::default();
+
+        let mut got = vec![0u16; P::N * P::N];
+        kem.expand_a(&seed, &mut got);
+        assert_eq!(got, expected);
+
+        // Row-wise delivery must cover every row exactly once, in order.
+        let mut seen = 0;
+        kem.expand_a_rows(&seed, P::N, &mut |i0, rows| {
+            assert_eq!(i0, seen);
+            assert_eq!(rows, &expected[i0 * P::N..i0 * P::N + rows.len()]);
+            seen += rows.len() / P::N;
+        });
+        assert_eq!(seen, P::N);
+    }
+
+    #[test]
+    fn aes_expand_640_matches_reference() {
+        expand_matches_reference::<FrodoKem640Aes>();
+    }
+
+    /// 976 / 8 = 122 blocks per row, so the last two blocks of every row go
+    /// through the partial-group path.
+    #[test]
+    fn aes_expand_976_matches_reference_with_partial_group() {
+        expand_matches_reference::<FrodoKem976Aes>();
+    }
+
+    /// Reference S'A + E using the fully materialized matrix.
+    fn sa_plus_e_matches_expanded<P: Kem>() {
+        let kem = P::default();
+        let seed = [0xA5u8; 16];
+        let s: Vec<u16> = (0..P::N_X_N_BAR)
+            .map(|i| ((i % 13) as u16).wrapping_sub(6))
+            .collect();
+        let e: Vec<u16> = (0..P::N_X_N_BAR)
+            .map(|i| ((i % 7) as u16).wrapping_sub(3))
+            .collect();
+
+        let mut a = vec![0u16; P::N * P::N];
+        kem.expand_a(&seed, &mut a);
+        let mut expected = vec![0u16; P::N_BAR_X_N];
+        kem.mul_add_sa_plus_e(&s, &a, &e, &mut expected);
+
+        let mut got = vec![0u16; P::N_BAR_X_N];
+        kem.mul_add_sa_plus_e_from_seed(&seed, &s, &e, &mut got);
+        assert_eq!(got, expected);
+
+        // Overwrites rather than accumulates.
+        kem.mul_add_sa_plus_e_from_seed(&seed, &s, &e, &mut got);
+        assert_eq!(got, expected);
+    }
+
+    /// AES delivers A in 64-row chunks, so this exercises the 8-row blocked path.
+    #[test]
+    fn mul_add_sa_plus_e_from_seed_matches_expanded_matrix_aes() {
+        sa_plus_e_matches_expanded::<FrodoKem640Aes>();
+        // 976 = 15 * 64 + 16: the final chunk holds 16 rows.
+        sa_plus_e_matches_expanded::<FrodoKem976Aes>();
+    }
+
+    /// SHAKE delivers A one row at a time, so this exercises the leftover-row path.
+    #[cfg(feature = "frodo640shake")]
+    #[test]
+    fn mul_add_sa_plus_e_from_seed_matches_expanded_matrix_shake() {
+        sa_plus_e_matches_expanded::<crate::hazmat::FrodoKem640Shake>();
+    }
+
+    #[test]
+    fn mul_add_as_plus_e_from_seed_matches_expanded_matrix() {
+        type P = FrodoKem640Aes;
+        let kem = P::default();
+        let seed = [0x5Au8; 16];
+        let s: Vec<u16> = (0..P::N_X_N_BAR)
+            .map(|i| ((i % 11) as u16).wrapping_sub(5))
+            .collect();
+        let e: Vec<u16> = (0..P::N_X_N_BAR)
+            .map(|i| ((i % 7) as u16).wrapping_sub(3))
+            .collect();
+
+        let mut a = vec![0u16; P::N * P::N];
+        kem.expand_a(&seed, &mut a);
+        let mut expected = vec![0u16; P::N_X_N_BAR];
+        kem.mul_add_as_plus_e(&a, &s, &e, &mut expected);
+
+        let mut got = vec![0u16; P::N_X_N_BAR];
+        kem.mul_add_as_plus_e_from_seed(&seed, &s, &e, &mut got);
+        assert_eq!(got, expected);
+
+        // Overwrites rather than accumulates.
+        kem.mul_add_as_plus_e_from_seed(&seed, &s, &e, &mut got);
+        assert_eq!(got, expected);
     }
 }

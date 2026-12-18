@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0]
+
+### Added
+
+- Experimental `katana` feature: the Katana forward-secure ratcheting KEM from
+  the Triple Ratchet paper (Dodis, Jost, Katsumata, Prest, Schmidt, EUROCRYPT
+  2025, ePrint 2025/078), built on FrodoKEM-640, -976 and -1344 LWE. Not for
+  production use.
+- `katana` criterion benchmark comparing a Katana ratchet step with a
+  FrodoKEM and eFrodoKEM KEM-based step (`cargo bench --features katana,efrodo
+  --bench katana`).
+
 ## [0.10.0]
 
 ### Changed

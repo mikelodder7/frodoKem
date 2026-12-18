@@ -109,6 +109,9 @@ pub mod hazmat;
 #[cfg(not(feature = "hazmat"))]
 mod hazmat;
 
+#[cfg(feature = "katana")]
+pub mod katana;
+
 use hazmat::*;
 
 use ctutils::{Choice, CtEq};

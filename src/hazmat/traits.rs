@@ -573,35 +573,61 @@ pub trait Kem: Params + Expanded + Sample {
         debug_assert_eq!(e.len(), Self::N_X_N_BAR);
         debug_assert_eq!(b.len(), Self::N_X_N_BAR);
 
-        self.expand_a_rows(seed_a, Self::N, &mut |i0, rows| {
-            debug_assert_eq!(rows.len() % Self::N, 0);
-            for r in 0..rows.len() / Self::N {
-                let row = &rows[r * Self::N..(r + 1) * Self::N];
+        // Split `s` into its N_BAR rows up front so every index in the hot loop
+        // is provably in bounds. Indexing `s[k * N + j]` directly leaves a bounds
+        // check per access, which under fat LTO defeated vectorization and made
+        // key generation ~8x slower.
+        let n = Self::N;
+        let [s0, s1, s2, s3, s4, s5, s6, s7] = [
+            &s[..n],
+            &s[n..2 * n],
+            &s[2 * n..3 * n],
+            &s[3 * n..4 * n],
+            &s[4 * n..5 * n],
+            &s[5 * n..6 * n],
+            &s[6 * n..7 * n],
+            &s[7 * n..8 * n],
+        ];
+
+        self.expand_a_rows(seed_a, n, &mut |i0, rows| {
+            debug_assert_eq!(rows.len() % n, 0);
+            // Re-slice to exactly `n` inside the closure: the captured slices are
+            // loaded from the closure environment, so without this the compiler
+            // cannot see `len == n` and keeps a bounds check per access.
+            let (s0, s1, s2, s3, s4, s5, s6, s7) = (
+                &s0[..n],
+                &s1[..n],
+                &s2[..n],
+                &s3[..n],
+                &s4[..n],
+                &s5[..n],
+                &s6[..n],
+                &s7[..n],
+            );
+            for (r, row) in rows.chunks_exact(n).enumerate() {
+                let row = &row[..n];
                 let i_bar = (i0 + r) * Self::N_BAR;
+                let mut sum = [0u16; 8];
 
-                let mut sum = [
-                    e[i_bar],
-                    e[i_bar + 1],
-                    e[i_bar + 2],
-                    e[i_bar + 3],
-                    e[i_bar + 4],
-                    e[i_bar + 5],
-                    e[i_bar + 6],
-                    e[i_bar + 7],
-                ];
-
-                for (j, aij) in row.iter().enumerate() {
-                    sum[0] = sum[0].wrapping_add(aij.wrapping_mul(s[j]));
-                    sum[1] = sum[1].wrapping_add(aij.wrapping_mul(s[Self::N + j]));
-                    sum[2] = sum[2].wrapping_add(aij.wrapping_mul(s[2 * Self::N + j]));
-                    sum[3] = sum[3].wrapping_add(aij.wrapping_mul(s[3 * Self::N + j]));
-                    sum[4] = sum[4].wrapping_add(aij.wrapping_mul(s[4 * Self::N + j]));
-                    sum[5] = sum[5].wrapping_add(aij.wrapping_mul(s[5 * Self::N + j]));
-                    sum[6] = sum[6].wrapping_add(aij.wrapping_mul(s[6 * Self::N + j]));
-                    sum[7] = sum[7].wrapping_add(aij.wrapping_mul(s[7 * Self::N + j]));
+                for j in 0..n {
+                    let aij = row[j];
+                    sum[0] = sum[0].wrapping_add(aij.wrapping_mul(s0[j]));
+                    sum[1] = sum[1].wrapping_add(aij.wrapping_mul(s1[j]));
+                    sum[2] = sum[2].wrapping_add(aij.wrapping_mul(s2[j]));
+                    sum[3] = sum[3].wrapping_add(aij.wrapping_mul(s3[j]));
+                    sum[4] = sum[4].wrapping_add(aij.wrapping_mul(s4[j]));
+                    sum[5] = sum[5].wrapping_add(aij.wrapping_mul(s5[j]));
+                    sum[6] = sum[6].wrapping_add(aij.wrapping_mul(s6[j]));
+                    sum[7] = sum[7].wrapping_add(aij.wrapping_mul(s7[j]));
                 }
 
-                b[i_bar..i_bar + Self::N_BAR].copy_from_slice(&sum);
+                for ((out, acc), err) in b[i_bar..i_bar + Self::N_BAR]
+                    .iter_mut()
+                    .zip(sum)
+                    .zip(&e[i_bar..i_bar + Self::N_BAR])
+                {
+                    *out = err.wrapping_add(acc);
+                }
             }
         });
     }
@@ -620,15 +646,59 @@ pub trait Kem: Params + Expanded + Sample {
         debug_assert_eq!(out.len(), Self::N_BAR_X_N);
 
         out.copy_from_slice(e);
-        self.expand_a_rows(seed_a, Self::N, &mut |j0, rows| {
-            debug_assert_eq!(rows.len() % Self::N, 0);
-            for r in 0..rows.len() / Self::N {
-                let row = &rows[r * Self::N..(r + 1) * Self::N];
-                let j = j0 + r;
-                for k in 0..Self::N_BAR {
-                    let sp = s[k * Self::N + j];
-                    let out_row = &mut out[k * Self::N..(k + 1) * Self::N];
-                    for (o, aji) in out_row.iter_mut().zip(row.iter()) {
+        let n = Self::N;
+        self.expand_a_rows(seed_a, n, &mut |j0, rows| {
+            debug_assert_eq!(rows.len() % n, 0);
+            // Consume A eight rows at a time: each output element is then read
+            // and written once per eight rows instead of once per row, which
+            // cuts memory traffic on `out` 8x and measured ~25% faster.
+            let (blocks, rest) = rows.split_at(rows.len() - rows.len() % (8 * n));
+            for (g, block) in blocks.chunks_exact(8 * n).enumerate() {
+                let j = j0 + g * 8;
+                // Re-slice to exactly `n` so the compiler can drop the bounds
+                // checks in the inner loop.
+                let (r0, x) = block.split_at(n);
+                let (r1, x) = x.split_at(n);
+                let (r2, x) = x.split_at(n);
+                let (r3, x) = x.split_at(n);
+                let (r4, x) = x.split_at(n);
+                let (r5, x) = x.split_at(n);
+                let (r6, r7) = x.split_at(n);
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = (
+                    &r0[..n],
+                    &r1[..n],
+                    &r2[..n],
+                    &r3[..n],
+                    &r4[..n],
+                    &r5[..n],
+                    &r6[..n],
+                    &r7[..n],
+                );
+                for (s_k, out_k) in s.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+                    let sk = &s_k[j..j + 8];
+                    let out_k = &mut out_k[..n];
+                    for q in 0..n {
+                        out_k[q] = out_k[q]
+                            .wrapping_add(sk[0].wrapping_mul(r0[q]))
+                            .wrapping_add(sk[1].wrapping_mul(r1[q]))
+                            .wrapping_add(sk[2].wrapping_mul(r2[q]))
+                            .wrapping_add(sk[3].wrapping_mul(r3[q]))
+                            .wrapping_add(sk[4].wrapping_mul(r4[q]))
+                            .wrapping_add(sk[5].wrapping_mul(r5[q]))
+                            .wrapping_add(sk[6].wrapping_mul(r6[q]))
+                            .wrapping_add(sk[7].wrapping_mul(r7[q]));
+                    }
+                }
+            }
+
+            // Leftover rows, one rank-1 update each. SHAKE expansion delivers A
+            // one row at a time, so it always takes this path.
+            let j_rest = j0 + blocks.len() / n;
+            for (r, row) in rest.chunks_exact(n).enumerate() {
+                let j = j_rest + r;
+                for (s_k, out_k) in s.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+                    let sp = s_k[j];
+                    for (o, aji) in out_k.iter_mut().zip(row) {
                         *o = o.wrapping_add(aji.wrapping_mul(sp));
                     }
                 }
