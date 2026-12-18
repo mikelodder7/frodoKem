@@ -1165,99 +1165,15 @@ impl Algorithm {
     ///
     /// Returns Err if the byte slice is not the correct length
     pub fn ciphertext_from_bytes(&self, buf: &[u8]) -> FrodoResult<Ciphertext> {
-        match self {
-            #[cfg(feature = "frodo640aes")]
-            Self::FrodoKem640Aes => {
-                hazmat::Ciphertext::<FrodoKem640Aes>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "frodo976aes")]
-            Self::FrodoKem976Aes => {
-                hazmat::Ciphertext::<FrodoKem976Aes>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "frodo1344aes")]
-            Self::FrodoKem1344Aes => {
-                hazmat::Ciphertext::<FrodoKem1344Aes>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "frodo640shake")]
-            Self::FrodoKem640Shake => {
-                hazmat::Ciphertext::<FrodoKem640Shake>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "frodo976shake")]
-            Self::FrodoKem976Shake => {
-                hazmat::Ciphertext::<FrodoKem976Shake>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "frodo1344shake")]
-            Self::FrodoKem1344Shake => hazmat::Ciphertext::<FrodoKem1344Shake>::from_slice(buf)
-                .map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                }),
-            #[cfg(feature = "efrodo640aes")]
-            Self::EphemeralFrodoKem640Aes => {
-                hazmat::Ciphertext::<EphemeralFrodoKem640Aes>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "efrodo976aes")]
-            Self::EphemeralFrodoKem976Aes => {
-                hazmat::Ciphertext::<EphemeralFrodoKem976Aes>::from_slice(buf).map(|s| Ciphertext {
-                    algorithm: *self,
-                    value: s.into_vec(),
-                })
-            }
-            #[cfg(feature = "efrodo1344aes")]
-            Self::EphemeralFrodoKem1344Aes => {
-                hazmat::Ciphertext::<EphemeralFrodoKem1344Aes>::from_slice(buf).map(|s| {
-                    Ciphertext {
-                        algorithm: *self,
-                        value: s.into_vec(),
-                    }
-                })
-            }
-            #[cfg(feature = "efrodo640shake")]
-            Self::EphemeralFrodoKem640Shake => {
-                hazmat::Ciphertext::<EphemeralFrodoKem640Shake>::from_slice(buf).map(|s| {
-                    Ciphertext {
-                        algorithm: *self,
-                        value: s.into_vec(),
-                    }
-                })
-            }
-            #[cfg(feature = "efrodo976shake")]
-            Self::EphemeralFrodoKem976Shake => {
-                hazmat::Ciphertext::<EphemeralFrodoKem976Shake>::from_slice(buf).map(|s| {
-                    Ciphertext {
-                        algorithm: *self,
-                        value: s.into_vec(),
-                    }
-                })
-            }
-            #[cfg(feature = "efrodo1344shake")]
-            Self::EphemeralFrodoKem1344Shake => {
-                hazmat::Ciphertext::<EphemeralFrodoKem1344Shake>::from_slice(buf).map(|s| {
-                    Ciphertext {
-                        algorithm: *self,
-                        value: s.into_vec(),
-                    }
-                })
-            }
+        // A ciphertext has no structure to validate beyond its length, so check
+        // it against this algorithm's parameters instead of dispatching per type.
+        if buf.len() != self.params().ciphertext_length {
+            return Err(Error::InvalidCiphertextLength(buf.len()));
         }
+        Ok(Ciphertext {
+            algorithm: *self,
+            value: buf.to_vec(),
+        })
     }
 
     /// Obtain a shared secret from a byte slice
@@ -1885,6 +1801,26 @@ mod tests {
     use rand_core::{Rng, SeedableRng, UnwrapErr};
     use rstest::*;
     use safe_oqs::kem;
+
+    #[test]
+    fn ciphertext_from_bytes_validates_length_for_every_algorithm() {
+        for &algorithm in Algorithm::enabled_algorithms() {
+            let len = algorithm.params().ciphertext_length;
+            let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+
+            let ct = algorithm.ciphertext_from_bytes(&bytes).unwrap();
+            assert_eq!(ct.algorithm(), algorithm);
+            assert_eq!(ct.value(), bytes.as_slice());
+
+            for bad in [0, len - 1, len + 1] {
+                let buf = vec![0u8; bad];
+                assert!(matches!(
+                    algorithm.ciphertext_from_bytes(&buf),
+                    Err(Error::InvalidCiphertextLength(got)) if got == bad
+                ));
+            }
+        }
+    }
 
     #[test]
     fn algorithms_and_value_types_cover_public_conversions() {

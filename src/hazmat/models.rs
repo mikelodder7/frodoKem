@@ -99,11 +99,6 @@ from_slice_impl!(Ciphertext, CIPHERTEXT_LENGTH, InvalidCiphertextLength);
 serde_impl!(Ciphertext);
 
 impl<P: Params> Ciphertext<P> {
-    /// Consume this ciphertext and return its serialized bytes.
-    pub(crate) fn into_vec(self) -> Vec<u8> {
-        self.0
-    }
-
     /// Convert a slice of bytes into a ciphertext
     pub fn from_slice(bytes: &[u8]) -> FrodoResult<Self> {
         if bytes.len() != P::CIPHERTEXT_LENGTH {
